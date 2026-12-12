@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Do not commit vendor firmware, generated wires, or local artifacts
+*.bin
+*.elf
+*.uf2
+artifacts/
+ap01-wire.bin
+*.wire.bin
+
+# Local logs / secrets / certs
+*.log
+*.pid
+*.pem
+*.key
+*.p12
+
+# OS
+.DS_Store
