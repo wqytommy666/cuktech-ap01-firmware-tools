@@ -4,6 +4,31 @@
 REA 证据写清楚。所有写设备的命令默认都是 dry-run，只有显式加 `--execute`
 才会真正下发。
 
+> ## ⚠️ 2026-12-13 实测更正（先读这一段）
+>
+> 本文早期版本的「0031 已验证」「0041/0055 免降级直写成立」**已被实测推翻**：
+>
+> 1. **局域网 `miIO.ota` 在 0031 / 0041 / 0055 三个版本里都被固件主动丢弃。**
+>    handler 入口是同一段判定：
+>    `lw a5,24(a0) ; andi a5,a5,2 ; bnez a5,<正常流程>`，不通过就打印
+>    `"[%s] %s: ota is from local, droped..."` 并返回
+>    `-30020 service not available.`。
+>    全固件只有两处会置这个 bit（`0xa0147cb2`、`0xa01552e6`），都在
+>    **云连接/握手**状态机里，局域网会话拿不到。地址见 §1.6。
+> 2. **云端 `home/rpc/{did}` 的 `miIO.ota` 对任何 URL 都拒绝**：官方 CDN 形状
+>    (`cdn.cnbj1.fds.api.mi-img.com/miio.firmware/...`)、`otafs.mi.com`、
+>    FDS 用户桶、本地 HTTP、甚至**空参数**，全部返回
+>    `{"code": -1, "message": "ota bucket not permit", "result": null}`。
+>    同一 did 的 `miIO.info` / `get_ota_state` / `get_ota_progress` 都正常，
+>    说明是云侧在**转发给设备之前**按设备的 OTA bucket 策略拒绝
+>    （该字符串不存在于任何固件）。
+> 3. 结论：**「下载落盘」这一步在本机拿不到入口**，而 `miIO.recovery` 只是
+>    *提交*已落盘镜像、自身不下载。因此路线 A / B 目前都**不可执行**。
+>
+> 本文仍然有效、可执行的部分是：**镜像构建与尾部/CRC 校验**（§2.1、§3.2、
+> §5）、以及**降级路线 C**（前提是你已有一个合法签名的 0031 包）。
+> 真正能写自定义镜像的路径见 §6.1。
+
 相关工具：
 
 - `ap01_flash_custom.py` —— 本文新增：镜像检查、尾部刷新、首字节预反转、
@@ -17,16 +42,18 @@ REA 证据写清楚。所有写设备的命令默认都是 dry-run，只有显�
 
 ## 0. 一句话结论
 
-| 设备当前版本 | 推荐路线 | 需要降级？ | 需要签名？ |
+| 设备当前版本 | 推荐路线 | 现在能执行吗？ | 原因 |
 | --- | --- | --- | --- |
-| `1.0.2_0031` | **A. unsigned 直装**（已验证） | 否 | 否 |
-| `1.0.2_0041` / `0055` | **B. 免降级直写**（下载落盘 + recovery 切槽） | **否** | 否（靠 recovery 绕过 install 验签） |
-| `0041` / `0055`，B 失败 | **C. 降级到 0031**（保守） | 是 | 0031 官方签名合法 |
+| `1.0.2_0031` | A. unsigned 直装 | **不能** | 局域网 `miIO.ota` 被固件丢弃（-30020）；云侧拒绝自定义 URL |
+| `1.0.2_0041` / `0055` | B. 下载落盘 + recovery 切槽 | **不能** | 下载阶段同样只能由云端触发，云侧拒绝；recovery 只能提交、不能下载 |
+| `0041` / `0055` | C. 降级到 0031 | 取决于你手上有没有合法签名包 | 降级走同一条 `miIO.ota`，同样需要云端放行 |
+| 任意版本 | D. 硬件（UART/USB BootROM ISP） | **能** | 不经固件校验，直接写 flash；见 §6.1 |
 
-> 关键点：0041/0055 的 `miIO.ota` **下载阶段**会先把镜像流式写进非活动槽，
-> **安装阶段**才验签。验签失败只让 install 中止，不会擦掉已经写进去的槽。
-> `miIO.recovery` 是第二条独立提交入口，只校验尾部长度 + CRC32，然后
-> `boardctl(0xff13)` 切槽。所以“免降级直写”成立。
+> 关键点（静态分析成立、但入口不通）：0041/0055 的 `miIO.ota` **下载阶段**会先把
+> 镜像流式写进非活动槽，**安装阶段**才验签；`miIO.recovery` 是独立提交入口，
+> 只校验尾部长度 + CRC32。问题是“下载”这个动作本身被限定为云通道，
+> 本地 RPC 在 handler 第一行就被丢弃（§1.6），云侧又拒绝自定义 URL。
+> 所以「免降级直写」的设计思路成立，**但缺少一个可用的下载入口**。
 
 ---
 
@@ -114,17 +141,75 @@ FUN_ram_a0055a14(0xff13, 0);                  // 切槽
 改过的镜像”的概率。唯一未证实的是 eFuse 安全启动（属于独立熔丝，消费级
 设备通常未开；若开了，官方镜像也不会是 `sign_type=0`）。
 
-### 1.6 0031 是宽松版本
+### 1.6 0031 / 0041 / 0055 都禁止「局域网 OTA」
 
-`0031` 固件里没有 `unsigned app firmware rejected`，也没有 0041 的
-`fw_tag_verify` 那套严格流程。已有的 `ap01_custom_ota.py`（`signed_file:false`）
-已经在真机上装过自定义仪表盘并目视确认，说明 **0031 原生接受未签名镜像**。
+0031 固件里确实没有 `unsigned app firmware rejected`，也不做 0041 的
+`fw_tag_verify`——但它在更前面就把请求丢掉了。
+
+三个版本的 `miIO.ota` handler 入口是同一段判定：
+
+```asm
+# 0031 0xa01125ca / 0041 0xa011590e / 0055 0xa011b13c
+lw   a5,24(a0)        # a0 = 本次 RPC 的会话对象
+andi a5,a5,2
+bnez a5,<正常流程>    # bit1 置位才继续
+# 失败分支：打印日志 + 回 -30020
+lui  s1,0xffff9
+addi s1,s1,-1348      # 0xffff8abc == -30020
+```
+
+- 失败日志：`"[%s] %s: ota is from local, droped..."`
+  （0031 `0xa0529f64`，0055 `0xa05a472c`；0041 同段代码）。
+- 错误体：`"service not available."`（0031 `0xa01c43ec`，0055 `0xa01cfa4c`）。
+- **只有两处**会把该 bit 置 1，且都在云连接/握手状态机里：
+  `0xa0147cb2`（对 `(a0+128)+24` 做 `(v & ~1) | 2`）和 `0xa01552e6`
+  （`ori a5,a5,2 ; sw a5,24(s1)`）。局域网 UDP 会话走不到这两处。
+
+实测（0031 真机）：`miIO.ota {}`、`ota.downgrade` 恒返回
+`{'code': -30020, 'message': 'service not available.'}`，重启后依旧；
+`miIO.get_ota_state` / `get_ota_progress` / `miIO.info` 全部正常。
+
+### 1.7 云端同样不放行自定义 URL
+
+同一 did（`2197218725`，`njcuk.enstor.ap01`）经 `home/rpc/{did}`：
+
+| method | 结果 |
+| --- | --- |
+| `miIO.info` | `code: 0`，真实设备数据 |
+| `miIO.get_ota_state` | `["idle"]` |
+| `miIO.get_ota_progress` | `[101]` |
+| `miIO.ota {}`（空参数） | `{"code": -1, "message": "ota bucket not permit"}` |
+| `miIO.ota` + `cdn.cnbj1.fds.api.mi-img.com/miio.firmware/...` | 同上 |
+| `miIO.ota` + `otafs.mi.com/miinote/ota/...` | 同上 |
+| `miIO.ota` + FDS 用户桶 / `http://192.168.x.y:port/...` | 同上 |
+
+`ota bucket not permit` 不存在于任何固件字符串中，且空参数也报同一句，
+说明云侧在**转发前**按设备 OTA bucket 策略拒绝，与 URL 内容无关。
+
+### 1.8 `miIO.recovery` 不是下载器
+
+0031 的 `miIO.recovery`（`0xa00680ec`）流程：
+
+1. 读 KV `ot_config/recovery_para`（4 字节），首字节为 0 → 打印
+   `"recovery disable"` 并跳过；
+2. 若正在 OTA → `"in ota, not ready to recovery"`；
+3. 过 `0xa0063f00(dev, module)` 门（`module` 为偶数，如 `inc`，直接被拒）；
+4. 打印 `UPDATE_FIRMWARE_PATH: %s, recovery_module: %x`，投递安装 worker。
+
+0041/0055 的对应函数只校验尾部长度 + CRC32（§1.4）。
+**它从头到尾只读已经写好的槽，不接收 URL、不下载。**
+
+`miIO.ota_install`（0031 `0xa010d4c6`）同理：只投递安装 worker，不接收文件。
 
 ---
 
-## 2. 路线 A：0031 设备，unsigned 直装（已验证）
+## 2. 路线 A：0031 设备，unsigned 直装（当前无法下发）
 
 适用：`miIO.info` 的 `fw_ver == 1.0.2_0031`。
+
+> **入口不可用**：0031 的 `miIO.ota` 在 handler 第一行就把局域网请求丢弃
+> （§1.6 实测 `-30020`），云端也拒绝自定义 URL（§1.7）。
+> 本节只保留“生成镜像 + 校验”部分，下发命令在入口恢复前不会成功。
 
 ### 2.1 生成自定义镜像
 
@@ -159,15 +244,23 @@ cd /Users/wqytommy/NAS/wqytommy_nas/15_Codex/cuktech-ap01-tools
 installing → installed`，设备重启，`life` 下降。0031 的 unsigned 安装会自己
 切槽，不需要再发 `miIO.recovery`。
 
-> 注意：`unsigned` 路线 **不预反转首字节**，与已经真机验证的
-> `ap01_custom_ota.py` 行为一致。`ap01_flash_custom.py run --strategy unsigned`
-> 默认就是 `first_byte=0x42`。
+> ⚠️ 上面是**设计意图**，不是实测结果。2026-12 在 0031 真机上，
+> 这一步恒返回 `-30020 service not available.`（原因见 §1.6/§1.7）。
+> 在入口打通之前，`--execute` 只会得到同样的错误，不会写入任何东西。
+
+> 注意：`unsigned` 路线 **不预反转首字节**。`ap01_flash_custom.py run
+> --strategy unsigned` 默认就是 `first_byte=0x42`。
 
 ---
 
-## 3. 路线 B：0041/0055，免降级直写（本文重点）
+## 3. 路线 B：0041/0055，下载落盘 + recovery 切槽（设计成立，入口不通）
 
 适用：`fw_ver == 1.0.2_0041` 或 `0055`，且不想先降级。
+
+> **前置条件（本机不满足）**：必须有一个**能被云端放行**的 `miIO.ota`
+> 下载入口。静态分析证明下载确实发生在验签之前，但三个版本的 handler
+> 都只接受云通道请求（§1.6），而云侧对自定义 URL 一律
+> `ota bucket not permit`（§1.7）。所以下面第 2 步目前无路可走。
 
 ### 3.1 原理
 
@@ -305,9 +398,10 @@ first_byte: 0x42
 
 ---
 
-## 4. 路线 C：降级到 0031（保守）
+## 4. 路线 C：降级到 0031（依赖官方签名包 + 云端放行）
 
-适用：路线 B 失败，或你希望回到已验证的 0031 宽松版本。
+适用：路线 B 失败，或你手上有官方签名的 0031 包、并且它能通过云侧 OTA
+策略（降级同样走 `miIO.ota`，同样受 §1.6/§1.7 两道门限制）。
 
 ```bash
 cd /Users/wqytommy/NAS/wqytommy_nas/15_Codex/cuktech-ap01-tools
@@ -383,17 +477,27 @@ head 里的字段，需要重算 `zlib.crc32(header[0:252])` 写回 `header[0xfc
 
 ## 6. 风险、回滚与边界
 
-### 6.1 唯一未在真机证实的点
+### 6.1 真正的边界：先解决「下载入口」
 
-**boot2 是否接受改过的镜像。** 现有证据倾向“接受”：
+2026-12 之前的版本把“boot2 是否接受改过的镜像”当成唯一未证点，**这个判断
+是错的**：更大的问题是**根本没有可用的下载入口**。
 
-- BFNP flags：`sign_type=0`、`crc_ignore=1`、`hash_ignore=1`；
-- recovery 只查尾部 CRC，不验签；
-- 第三方 workbench 已经用同一条 recovery 链路完成 0041 → 0031。
+按可执行性排序：
 
-但仍不能 100% 排除 eFuse 安全启动。**第一次在 0041/0055 上走路线 B 时，
-请把它当成一次性实验**：确保设备电量充足、不要断电、准备好重写官方镜像的
-URL。
+1. **UART/USB BootROM ISP（确定性最高）**
+   BL618 的 boot ROM 协议（`bflb_iot_tool` / `BLFlashCommand`）不经过应用固件，
+   可整片读/写 8 MB flash。BFNP flags `0x72cf0100`（`sign_type=0`,
+   `crc_ignore=1`, `hash_ignore=1`）说明没有强制签名；只要 eFuse 安全启动没开，
+   就能直接写自有镜像。
+2. **pogo 工厂 OTA（待验证）**
+   固件里有 `PogoPinMng/UsbIfaceOta.c`、`UsbIfaceOtaStart` /
+   `ProceRespCmd cmdID = 0x%02x` / `ProcStatusReadFlash`、`/dev/ota`、
+   `arch_ota`。如果这套 cmdID 协议能在 5 针 pogo 上驱动，就是不开壳的软路径，
+   但目前还没有协议细节与真机验证。
+3. **云端 OTA（不可控）**
+   需要 Xiaomi 侧放行 OTA bucket，无法自行上传。
+
+即使入口打通，`boot2` 是否接受改过的镜像仍需一次性实验（eFuse 是最坏情况）。
 
 ### 6.2 回滚
 
@@ -424,6 +528,18 @@ print(d.get("fw_ver"), d.get("isOnline"), d.get("localip"))
 PY
 ```
 
+**动手之前先确认入口存在**（2026-12 的 0031 直接卡在这里）：
+
+```bash
+.venv/bin/python ap01_local_rpc.py call miIO.ota '{}'
+```
+
+- 返回 `{'code': -30020, 'message': 'service not available.'}` → 局域网入口
+  被固件丢弃（§1.6），**不要继续**，任何下发都不会生效；
+- 返回 `['ok']` 或进入 `downloading` → 才继续下面的验收。
+
+写入真正发生后的判读：
+
 - `miIO.info` 的 `life` 在恢复后下降 → 真的重启了；
 - 屏幕旋钮切到虚拟形象页 → 看到自定义图；
 - `miIO.get_ota_state` 回到 `idle`；
@@ -434,11 +550,29 @@ PY
 
 ## 8. 地址速查
 
+### 8.0 0031（`ap01-1.0.2_0031.elf`，2026-12 本轮实测的固件）
+
+| 功能 | 地址 |
+| --- | --- |
+| `miIO.ota` handler | `0xa01125b2` |
+| **局域网丢弃判定**（`lw a5,24(a0); andi a5,a5,2`） | `0xa01125ca` |
+| 丢弃日志 `ota is from local, droped...` | `0xa0529f64` |
+| `-30020` 立即数（`lui 0xffff9 + addi -1348`） | `0xa0112608` |
+| 置「云通道」bit（2 处） | `0xa0147cb2`、`0xa01552e6` |
+| `miIO.ota_install`（只投递 worker） | `0xa010d4c6` |
+| `miIO.recovery`（只提交已落盘镜像） | `0xa00680ec` |
+| recovery 的 KV 门 `ot_config/recovery_para` | `0xa005cb06` 调用点 `0xa0068218` |
+| recovery 的 OTA 全局门 | `0xa0063f00` 调用点 `0xa0068270` |
+| `miIO.restore`（同样有局域网丢弃判定） | `0xa0067a98` |
+| HTTPS 下载前置（要求 `proto=="https"`，否则 `disable http ota.`） | `0xa011144c` |
+| `miIO` 方法表（26 条 × 20 字节） | `0xa067624c` |
+
 ### 8.1 0041（`ap01-1.0.2_0041.elf`）
 
 | 功能 | 地址 |
 | --- | --- |
 | `miIO.ota` handler | `0xa01158f6` |
+| **局域网丢弃判定** | `0xa011590e` |
 | `parse`（拒绝 unsigned） | `0xa006f5ce` |
 | `install`（验签门） | `0xa0074d30` |
 | `fw_sign_verify`（PEM/mbedTLS） | `0xa0074b94` |
@@ -453,6 +587,8 @@ PY
 
 | 功能 | 地址 |
 | --- | --- |
+| `miIO.ota` handler | `0xa011b124` |
+| **局域网丢弃判定** | `0xa011b13c` |
 | `miIO.recovery` 处理器 | `0xa006b8fe` |
 | 提交函数（扫 magic + CRC + 切槽） | `0xa0065ac0` |
 | `install`（验签门） | `0xa006fc54` |

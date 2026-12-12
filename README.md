@@ -1,9 +1,14 @@
 # CUKTECH AP01 firmware tools
 
-Experimental tooling to write **custom firmware / screens** onto the CUKTECH
-10 power station's detachable AP01 display (BL618, NuttX, LVGL). It covers the
-**no-downgrade "direct write"** path for firmware `1.0.2_0041` / `0055`, plus a
-proven "downgrade to 0031" fallback.
+Experimental tooling and reverse-engineering notes for writing **custom firmware
+/ screens** onto the CUKTECH 10 power station's detachable AP01 display (BL618,
+NuttX, LVGL).
+
+> **Bottom line as of 2026-12-13:** the intended "no-downgrade direct write" path
+> is fully reverse-engineered at the instruction level, but it has **no usable
+> entry point** right now — the LAN `miIO.ota` handler drops local requests and
+> the Xiaomi cloud refuses custom OTA URLs. Image building, trailer/CRC handling
+> and parameter generation all work; the transport does not. Details below.
 
 > **This is research tooling. Writing firmware can brick the display.** Read
 > [reference/AP01_DIRECT_FLASH.zh-CN.md](reference/AP01_DIRECT_FLASH.zh-CN.md)
@@ -12,28 +17,58 @@ proven "downgrade to 0031" fallback.
 
 ---
 
-## What is proven
+## Status (2026-12-13): the download entry is blocked
 
-- `1.0.2_0041` / `0055` `miIO.ota` **downloads** the image into the inactive
-  slot before the install-time signature check. The install then fails the
-  signature check (expected) but **does not erase** the slot.
+**Read this before running anything.** The static analysis below is sound, but
+the *entry point* it depends on is closed:
+
+- `miIO.ota` from the **LAN is dropped by the firmware** on `0031`, `0041` and
+  `0055` alike. The handler starts with `lw a5,24(a0); andi a5,a5,2; bnez ...`
+  and otherwise logs `"ota is from local, droped..."` and returns
+  `-30020 service not available.` Only the cloud/handshake state machine ever
+  sets that bit (`0xa0147cb2`, `0xa01552e6` on 0031).
+- The **cloud path is refused** too: `home/rpc/{did}` + `miIO.ota` returns
+  `{"code": -1, "message": "ota bucket not permit"}` for every URL we tried
+  (official CDN shape, `otafs.mi.com`, FDS user bucket, local HTTP) **and for
+  empty params**, while `miIO.info` / `get_ota_state` on the same DID work.
+  That string does not exist in any firmware image.
+- `miIO.recovery` does **not** download anything: it only commits an image that
+  is already staged in the inactive slot (and is additionally gated by
+  `ot_config/recovery_para` + an "in ota" check).
+
+So the toolchain below (image build, trailer/CRC, parameter generation) still
+works, but **there is currently no known firmware-only transport** that puts a
+custom image into the staging slot. If your device returns anything other than
+`-30020` for `miIO.ota`, that is exactly the data point this repo is looking
+for — please open an issue.
+
+## What the static analysis established
+
+- `1.0.2_0041` / `0055` `miIO.ota` **would** write the image into the inactive
+  slot before the install-time signature check (the writer flips byte 0 as an
+  "incomplete" marker). Install then fails the signature check (expected) and
+  does **not** erase the slot.
 - `miIO.recovery` is a **separate commit path** that only checks the trailing
   length + CRC32 (`RECOVERYTAG`) and calls `boardctl(0xff13)`. It does **not**
   verify a signature or compare versions.
-- Therefore you can stage an unsigned custom image and commit it with
-  `miIO.recovery` — **without downgrading and without cracking the 0041 bin.**
+- Combine the two and you could stage an unsigned image and commit it without
+  downgrading — **if** you had a way to trigger the download. That "if" is the
+  current blocker.
 
 The reverse-engineering evidence (addresses, decompilation) is in
 [docs/AP01_POGO_UART_FINDINGS.zh-CN.md](docs/AP01_POGO_UART_FINDINGS.zh-CN.md)
-(§18 for 0041, §18.7 for 0055).
+(§18 for 0041, §18.7 for 0055) and
+[reference/AP01_DIRECT_FLASH.zh-CN.md](reference/AP01_DIRECT_FLASH.zh-CN.md)
+(§1.6–§1.8 for the local/cloud gates).
 
-## Three routes
+## Routes
 
-| Device firmware | Route | Downgrade? | Notes |
+| Device firmware | Route | Works today? | Notes |
 | --- | --- | --- | --- |
-| `1.0.2_0031` | `--strategy unsigned` | no | 0031 accepts unsigned install; **no** first-byte pre-invert |
-| `1.0.2_0041` / `0055` | `--strategy direct` | **no** | stage + `miIO.recovery`; **pre-invert wire first byte** |
-| `0041` / `0055` fallback | `--strategy downgrade` | yes | official 0031 (signed) installs cleanly, then use `unsigned` |
+| `1.0.2_0031` | `--strategy unsigned` | **no** | `miIO.ota` dropped on LAN (`-30020`); no first-byte pre-invert |
+| `1.0.2_0041` / `0055` | `--strategy direct` | **no** | needs the blocked download entry; `miIO.recovery` only commits |
+| `0041` / `0055` | `--strategy downgrade` | only with a signed official package the cloud will serve | same `miIO.ota` entry |
+| any | hardware UART/USB BootROM ISP | **yes** | see `reference/AP01_BOOTROM_READONLY_RUNBOOK.md` |
 
 The first-byte inversion depends on the **running** firmware: 0041/0055's OTA
 writer flips byte 0 as an "unfinished" marker and only restores it on a

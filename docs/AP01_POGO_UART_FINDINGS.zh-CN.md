@@ -929,3 +929,44 @@ boardctl(0xff13, 0);                            // 0xa0055a14 → 改 BFPT 切�
 自检点：`ap01_flash_custom.py prepare` 处理官方 0031 后的 wire SHA-256 应为
 `828adbb3ba6087765e9888f40c42177104b4a327088d8e9a2847a35ee61b48de`，
 MD5 应为 `5b6e53f94fd19b4d458785885620e412`（与 workbench 公布值一致）。
+
+### 18.10 ⚠️ 2026-12-13 实测更正：链路成立，但没有下载入口
+
+上面 §18.1–§18.9 的寄存器级结论经复核仍然成立，**但漏掉了一个前置条件：
+必须有人先把镜像写进 staging 槽**。2026-12 在 0031 真机上的实测结果：
+
+| 调用 | 结果 |
+| --- | --- |
+| 局域网 `miIO.ota {}`（含重启后、多次） | 恒 `-30020 service not available.` |
+| 局域网 `ota.downgrade` | 同上 `-30020` |
+| 云端 `home/rpc/{did}` + `miIO.info` / `get_ota_state` / `get_ota_progress` | `code:0`，正常 |
+| 云端 `miIO.ota`（空参数 + 官方 CDN 形状 / `otafs.mi.com` / FDS 用户桶 / 本地 HTTP） | 全部 `{"code":-1,"message":"ota bucket not permit"}` |
+
+固件侧证据：**三个版本的 `miIO.ota` handler 入口是同一段判定**
+
+```asm
+# 0031 0xa01125ca / 0041 0xa011590e / 0055 0xa011b13c
+lw   a5,24(a0)     # a0 = 本次 RPC 的会话对象
+andi a5,a5,2
+bnez a5,<正常流程>
+# 失败：日志 + 返回 -30020
+```
+
+- 失败日志 `"[%s] %s: ota is from local, droped..."`
+  （0031 `0xa0529f64`，0055 `0xa05a472c`）；
+- 返回 `-30020` 的立即数出现在 `0xffff8abc`（`lui 0xffff9` + `addi -1348`）；
+- 全固件只有两处把该 bit 置 1，都在云连接/握手状态机里：`0xa0147cb2`、
+  `0xa01552e6`。局域网 UDP 会话永远拿不到。
+
+云端侧：`ota bucket not permit` **不存在于任何固件镜像**，空参数也报同一句
+→ 云侧在转发前按设备 OTA bucket 策略拒绝，与 URL 内容无关。
+
+补充：`miIO.recovery`（0031 `0xa00680ec`）不下载，只提交已落盘镜像，且另有
+两道门——KV `ot_config/recovery_para`（首字节 0 则 `"recovery disable"`）与
+`0xa0063f00` 的 module 检查（`inc`=2 直接被拒）。`miIO.ota_install`
+（`0xa010d4c6`）同样只投递 worker，不接收文件。
+
+**结论修正**：§18 描述的“写入先于验签 + recovery 只查 CRC”是真实存在的
+可提交路径，但它的**第一步（下载落盘）在当前固件里没有可用入口**。
+在找到新入口（硬件 BootROM ISP，或 pogo `UsbIfaceOta` 工厂协议）之前，
+0031/0041/0055 都无法免降级写入自定义镜像。
