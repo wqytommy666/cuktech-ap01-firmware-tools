@@ -489,13 +489,18 @@ head 里的字段，需要重算 `zlib.crc32(header[0:252])` 写回 `header[0xfc
    可整片读/写 8 MB flash。BFNP flags `0x72cf0100`（`sign_type=0`,
    `crc_ignore=1`, `hash_ignore=1`）说明没有强制签名；只要 eFuse 安全启动没开，
    就能直接写自有镜像。
-2. **pogo 工厂 OTA（待验证）**
-   固件里有 `PogoPinMng/UsbIfaceOta.c`、`UsbIfaceOtaStart` /
-   `ProceRespCmd cmdID = 0x%02x` / `ProcStatusReadFlash`、`/dev/ota`、
-   `arch_ota`。如果这套 cmdID 协议能在 5 针 pogo 上驱动，就是不开壳的软路径，
-   但目前还没有协议细节与真机验证。
+2. **pogo 工厂 OTA（已排除）**
+   0031 的 `PogoPinMng/UsbIfaceOta.c` 已逐函数核对：`0xa00b0f8a`
+   （`UsbIfaceOtaStart`）由 AP01 主动发 `0xD0`，用固件内嵌的 FIT
+   （`0xa01c818c`）/ bup（`0xa01d41a0`、`0xa01ee9cc`）表经 `0xD2` 推给
+   pogo 连接的远端设备（充电器/底座 MCU）；分发器与 `0xD0`–`0xD5`
+   状态机没有任何写 AP01 flash 的分支，PC 冒充远端也不能把镜像写进 AP01。
+   完整地址矩阵见
+   [docs/AP01_POGO_UART_FINDINGS.zh-CN.md](../docs/AP01_POGO_UART_FINDINGS.zh-CN.md)
+   §18.11。
 3. **云端 OTA（不可控）**
-   需要 Xiaomi 侧放行 OTA bucket，无法自行上传。
+   需要 Xiaomi 侧放行 OTA bucket，无法自行上传；空参数也返回
+   `ota bucket not permit`（§1.7）。
 
 即使入口打通，`boot2` 是否接受改过的镜像仍需一次性实验（eFuse 是最坏情况）。
 

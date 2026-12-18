@@ -38,9 +38,16 @@ the *entry point* it depends on is closed:
 
 So the toolchain below (image build, trailer/CRC, parameter generation) still
 works, but **there is currently no known firmware-only transport** that puts a
-custom image into the staging slot. If your device returns anything other than
-`-30020` for `miIO.ota`, that is exactly the data point this repo is looking
-for — please open an issue.
+custom image into the staging slot.
+
+- The pogo 5-pin `UsbIfaceOta` protocol is **not** an AP01 self-flash entry
+  either: AP01 acts as host and pushes its own embedded FIT/bup tables to the
+  remote charger/dock MCU over UART1. Full handler/state-machine evidence is
+  in [§18.11](docs/AP01_POGO_UART_FINDINGS.zh-CN.md). The only physical entry
+  left is the hardware BootROM ISP.
+
+If your device returns anything other than `-30020` for `miIO.ota`, that is
+exactly the data point this repo is looking for — please open an issue.
 
 ## What the static analysis established
 
@@ -68,6 +75,7 @@ The reverse-engineering evidence (addresses, decompilation) is in
 | `1.0.2_0031` | `--strategy unsigned` | **no** | `miIO.ota` dropped on LAN (`-30020`); no first-byte pre-invert |
 | `1.0.2_0041` / `0055` | `--strategy direct` | **no** | needs the blocked download entry; `miIO.recovery` only commits |
 | `0041` / `0055` | `--strategy downgrade` | only with a signed official package the cloud will serve | same `miIO.ota` entry |
+| any | pogo 5-pin UART `UsbIfaceOta` | **not an AP01 entry** | AP01 pushes its embedded FIT/bup to the remote charger/dock MCU; no AP01 flash write path (§18.11) |
 | any | hardware UART/USB BootROM ISP | **yes** | see `reference/AP01_BOOTROM_READONLY_RUNBOOK.md` |
 
 The first-byte inversion depends on the **running** firmware: 0041/0055's OTA
